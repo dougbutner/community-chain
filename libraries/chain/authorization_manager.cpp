@@ -12,6 +12,7 @@
 #include <eosio/chain/protocol_state_object.hpp>
 #include <eosio/chain/deep_mind.hpp>
 #include <eosio/chain/key_types.hpp>
+#include <deque>
 
 
 namespace eosio { namespace chain {
@@ -62,6 +63,7 @@ namespace eosio { namespace chain {
             value.owner = row.owner;
             value.last_updated = row.last_updated;
             value.auth = row.auth;
+            value.epoch = {};
 
             value.parent = 0;
             if (value.id == 0) {
@@ -102,6 +104,10 @@ namespace eosio { namespace chain {
             return;
          ret += _db.get_index<index_t>().size();
       });
+      const auto& perms = _db.get_index<permission_index, by_id>();
+      for( auto itr = perms.begin(); itr != perms.end(); ++itr )
+         if( itr->epoch.period_sec != 0 )
+            ++ret;
       return ret;
    }
 
@@ -120,6 +126,27 @@ namespace eosio { namespace chain {
                row_counter.progress();
             });
          });
+      });
+
+      const auto& perms = _db.get_index<permission_index, by_id>();
+      bool any_epoch = false;
+      for( auto itr = perms.begin(); itr != perms.end(); ++itr ) {
+         if( itr->epoch.period_sec != 0 ) {
+            any_epoch = true;
+            break;
+         }
+      }
+      if( !any_epoch )
+         return;
+
+      snapshot->write_section("eosio::chain::permission_epoch", [this, &row_counter]( auto& section ) {
+         const auto& rows = _db.get_index<permission_index, by_id>();
+         for( auto itr = rows.begin(); itr != rows.end(); ++itr ) {
+            if( itr->epoch.period_sec == 0 )
+               continue;
+            section.add_row( permission_epoch_snapshot_row{ itr->owner, itr->name, itr->epoch }, _db );
+            row_counter.progress();
+         }
       });
    }
 
@@ -142,6 +169,25 @@ namespace eosio { namespace chain {
             }
          });
       });
+   }
+
+   void authorization_manager::read_permission_epochs( const snapshot_reader_ptr& snapshot ) {
+      // Permission rows are loaded on the snapshot work queue. This runs after that queue
+      // drains. Snapshots from before epoch decay have no section; those epochs stay zero.
+      try {
+         snapshot->read_section("eosio::chain::permission_epoch", [this]( auto& section ) {
+            bool more = !section.empty();
+            while( more ) {
+               permission_epoch_snapshot_row row;
+               more = section.read_row( row );
+               const auto& perm = _db.get<permission_object, by_owner>( boost::make_tuple( row.owner, row.name ) );
+               _db.modify( perm, [&]( auto& po ) { po.epoch = row.epoch; } );
+            }
+         });
+      } catch( const snapshot_exception& e ) {
+         if( e.to_detail_string().find( "no section" ) == std::string::npos )
+            throw;
+      }
    }
 
    // The keys of an authority stored in a permission: a supported key type (EM and ED from genesis), and an EM key
@@ -244,6 +290,24 @@ namespace eosio { namespace chain {
       });
    }
 
+   void authorization_manager::modify_permission_epoch( const permission_object& permission, const auth_epoch& epoch, bool is_trx_transient ) {
+      _db.modify( permission, [&](permission_object& po) {
+         auto dm_logger = _control.get_deep_mind_logger(is_trx_transient);
+
+         std::optional<permission_object> old_permission;
+         if (dm_logger) {
+            old_permission = po;
+         }
+
+         po.epoch = epoch;
+         po.last_updated = _control.pending_block_time();
+
+         if (dm_logger) {
+            dm_logger->on_modify_permission(*old_permission, po);
+         }
+      });
+   }
+
    void authorization_manager::remove_permission( const permission_object& permission, bool is_trx_transient ) {
       const auto& index = _db.template get_index<permission_index, by_parent>();
       auto range = index.equal_range(permission.id);
@@ -313,6 +377,7 @@ namespace eosio { namespace chain {
       // Special case native actions cannot be linked to a minimum permission, so there is no need to check.
       if( scope == config::system_account_name ) {
           EOS_ASSERT( act_name != updateauth::get_name() &&
+                     act_name != setepoch::get_name() &&
                      act_name != deleteauth::get_name() &&
                      act_name != linkauth::get_name() &&
                      act_name != unlinkauth::get_name() &&
@@ -353,6 +418,25 @@ namespace eosio { namespace chain {
                   irrelevant_auth_exception,
                   "updateauth action declares irrelevant authority '${auth}'; minimum authority is ${min}",
                   ("auth", auth)("min", permission_level{update.account, min_permission->name}) );
+   }
+
+   void authorization_manager::check_setepoch_authorization( const setepoch& update,
+                                                             const vector<permission_level>& auths
+                                                           )const
+   {
+      EOS_ASSERT( auths.size() == 1, irrelevant_auth_exception,
+                  "setepoch action should only have one declared authorization" );
+      const auto& auth = auths[0];
+      EOS_ASSERT( auth.actor == update.account, irrelevant_auth_exception,
+                  "the owner of the affected permission needs to be the actor of the declared authorization" );
+
+      const auto& min_permission = get_permission({update.account, update.permission});
+
+      EOS_ASSERT( get_permission(auth).satisfies( min_permission,
+                                                  _db.get_index<permission_index>().indices() ),
+                  irrelevant_auth_exception,
+                  "setepoch action declares irrelevant authority '${auth}'; minimum authority is ${min}",
+                  ("auth", auth)("min", permission_level{min_permission.owner, min_permission.name}) );
    }
 
    void authorization_manager::check_deleteauth_authorization( const deleteauth& del,
@@ -499,11 +583,16 @@ namespace eosio { namespace chain {
 
       auto effective_provided_delay =  (provided_delay >= delay_max_limit) ? fc::microseconds::maximum() : provided_delay;
 
-      auto checker = make_auth_checker( [&](const permission_level& p) -> const shared_authority* {
-                                          if(const permission_object* po = find_permission(p))
-                                             return &po->auth;
-                                          else
-                                             return nullptr;
+      const bool epoch_decay = _control.is_builtin_activated( builtin_protocol_feature_t::permission_epoch_decay );
+      const uint32_t now_sec = _control.pending_block_time().sec_since_epoch();
+      std::deque<authority> decayed_auths;
+
+      auto checker = make_auth_checker( [&](const permission_level& p) -> const authority* {
+                                          if(const permission_object* po = find_permission(p)) {
+                                             decayed_auths.push_back( apply_epoch_decay( po->auth, epoch_decay ? po->epoch : auth_epoch{}, now_sec ) );
+                                             return &decayed_auths.back();
+                                          }
+                                          return nullptr;
                                         },
                                         _control.get_global_properties().configuration.max_authority_depth,
                                         provided_keys,
@@ -523,6 +612,8 @@ namespace eosio { namespace chain {
 
             if( act.name == updateauth::get_name() ) {
                check_updateauth_authorization( act.data_as<updateauth>(), act.authorization );
+            } else if( act.name == setepoch::get_name() ) {
+               check_setepoch_authorization( act.data_as<setepoch>(), act.authorization );
             } else if( act.name == deleteauth::get_name() ) {
                check_deleteauth_authorization( act.data_as<deleteauth>(), act.authorization );
             } else if( act.name == linkauth::get_name() ) {
@@ -605,11 +696,16 @@ namespace eosio { namespace chain {
 
       auto delay_max_limit = fc::seconds( _control.get_global_properties().configuration.max_transaction_delay );
 
-      auto checker = make_auth_checker( [&](const permission_level& p) -> const shared_authority* {
-                                          if(const permission_object* po = find_permission(p))
-                                             return &po->auth;
-                                          else
-                                             return nullptr;
+      const bool epoch_decay = _control.is_builtin_activated( builtin_protocol_feature_t::permission_epoch_decay );
+      const uint32_t now_sec = _control.pending_block_time().sec_since_epoch();
+      std::deque<authority> decayed_auths;
+
+      auto checker = make_auth_checker( [&](const permission_level& p) -> const authority* {
+                                          if(const permission_object* po = find_permission(p)) {
+                                             decayed_auths.push_back( apply_epoch_decay( po->auth, epoch_decay ? po->epoch : auth_epoch{}, now_sec ) );
+                                             return &decayed_auths.back();
+                                          }
+                                          return nullptr;
                                         },
                                         _control.get_global_properties().configuration.max_authority_depth,
                                         provided_keys,
@@ -641,11 +737,16 @@ namespace eosio { namespace chain {
                                                                        fc::microseconds provided_delay
                                                                      )const
    {
-      auto checker = make_auth_checker( [&](const permission_level& p) -> const shared_authority* {
-                                          if(const permission_object* po = find_permission(p))
-                                             return &po->auth;
-                                          else
-                                             return nullptr;
+      const bool epoch_decay = _control.is_builtin_activated( builtin_protocol_feature_t::permission_epoch_decay );
+      const uint32_t now_sec = _control.pending_block_time().sec_since_epoch();
+      std::deque<authority> decayed_auths;
+
+      auto checker = make_auth_checker( [&](const permission_level& p) -> const authority* {
+                                          if(const permission_object* po = find_permission(p)) {
+                                             decayed_auths.push_back( apply_epoch_decay( po->auth, epoch_decay ? po->epoch : auth_epoch{}, now_sec ) );
+                                             return &decayed_auths.back();
+                                          }
+                                          return nullptr;
                                         },
                                         _control.get_global_properties().configuration.max_authority_depth,
                                         candidate_keys,

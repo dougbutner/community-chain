@@ -1,4 +1,5 @@
 #pragma once
+#include <eosio/chain/auth_epoch.hpp>
 #include <eosio/chain/authority.hpp>
 #include <eosio/chain/database_utils.hpp>
 
@@ -32,6 +33,7 @@ namespace eosio { namespace chain {
       permission_name                   name; ///< human-readable name for the permission (should not be changed within a chainbase modifier lambda)
       time_point                        last_updated; ///< the last time this authority was updated
       shared_authority                  auth; ///< authority required to execute this permission
+      auth_epoch                        epoch; ///< epoch decay; period_sec == 0 means off
 
 
       /**
@@ -79,6 +81,14 @@ namespace eosio { namespace chain {
       authority         auth; ///< authority required to execute this permission
    };
 
+   // Written as its own snapshot section so a snapshot from before epoch decay still loads.
+   // Permissions absent from the section have a zero epoch.
+   struct permission_epoch_snapshot_row {
+      account_name    owner;
+      permission_name name;
+      auth_epoch      epoch;
+   };
+
 
    struct by_parent;
    struct by_owner;
@@ -112,7 +122,7 @@ namespace eosio { namespace chain {
       template<>
       struct billable_size<permission_object> { // Also counts memory usage of the associated permission_usage_object
          static const uint64_t  overhead = 5 * overhead_per_row_per_index_ram_bytes; ///< 5 indices 2x internal ID, parent, owner, name
-         static const uint64_t  value = (config::billable_size_v<shared_authority> + 64) + overhead;  ///< fixed field size + overhead
+         static const uint64_t  value = (config::billable_size_v<shared_authority> + 80) + overhead;  ///< fixed field size + epoch + overhead
       };
    }
 } } // eosio::chain
@@ -120,7 +130,8 @@ namespace eosio { namespace chain {
 CHAINBASE_SET_INDEX_TYPE(eosio::chain::permission_object, eosio::chain::permission_index)
 CHAINBASE_SET_INDEX_TYPE(eosio::chain::permission_usage_object, eosio::chain::permission_usage_index)
 
-FC_REFLECT(eosio::chain::permission_object, (usage_id)(parent)(owner)(name)(last_updated)(auth))
+FC_REFLECT(eosio::chain::permission_object, (usage_id)(parent)(owner)(name)(last_updated)(auth)(epoch))
 FC_REFLECT(eosio::chain::snapshot_permission_object, (parent)(owner)(name)(last_updated)(last_used)(auth))
+FC_REFLECT(eosio::chain::permission_epoch_snapshot_row, (owner)(name)(epoch))
 
 FC_REFLECT(eosio::chain::permission_usage_object, (last_used))

@@ -11,6 +11,7 @@ namespace eosio { namespace chain {
 
    class controller;
    struct updateauth;
+   struct setepoch;
    struct deleteauth;
    struct linkauth;
    struct unlinkauth;
@@ -27,6 +28,7 @@ namespace eosio { namespace chain {
          size_t expected_snapshot_row_count() const;
          void add_to_snapshot( const snapshot_writer_ptr& snapshot, snapshot_written_row_counter& row_counter ) const;
          void read_from_snapshot( const snapshot_reader_ptr& snapshot, std::atomic_size_t& row_counter, boost::asio::io_context& ctx );
+         void read_permission_epochs( const snapshot_reader_ptr& snapshot );
 
          const permission_object& create_permission( account_name account,
                                                      permission_name name,
@@ -45,6 +47,8 @@ namespace eosio { namespace chain {
                                                    );
 
          void modify_permission( const permission_object& permission, const authority& auth, bool is_trx_transient );
+
+         void modify_permission_epoch( const permission_object& permission, const auth_epoch& epoch, bool is_trx_transient );
 
          void remove_permission( const permission_object& permission, bool is_trx_transient );
 
@@ -124,6 +128,7 @@ namespace eosio { namespace chain {
 
          void             assert_authority_keys( const authority& auth, const char* action )const;
          void             check_updateauth_authorization( const updateauth& update, const vector<permission_level>& auths )const;
+         void             check_setepoch_authorization( const setepoch& update, const vector<permission_level>& auths )const;
          void             check_deleteauth_authorization( const deleteauth& del, const vector<permission_level>& auths )const;
          void             check_linkauth_authorization( const linkauth& link, const vector<permission_level>& auths )const;
          void             check_unlinkauth_authorization( const unlinkauth& unlink, const vector<permission_level>& auths )const;
