@@ -1387,6 +1387,7 @@ struct controller_impl {
    SET_APP_HANDLER( eosio, eosio, setcode );
    SET_APP_HANDLER( eosio, eosio, setabi );
    SET_APP_HANDLER( eosio, eosio, updateauth );
+   SET_APP_HANDLER( eosio, eosio, setepoch );
    SET_APP_HANDLER( eosio, eosio, deleteauth );
    SET_APP_HANDLER( eosio, eosio, linkauth );
    SET_APP_HANDLER( eosio, eosio, unlinkauth );
@@ -2527,6 +2528,8 @@ struct controller_impl {
       snapshot_load_workqueue.run(snapshot_load_threads, std::chrono::seconds(5), [&]() {
          ilog("Snapshot initialization ${pct}% complete", ("pct",(unsigned)(((double)rows_loaded/total_snapshot_rows)*100)));
       });
+
+      authorization.read_permission_epochs( snapshot );
 
       db.set_revision( chain_head.block_num() );
       db.create<database_header_object>([](const auto& header){
